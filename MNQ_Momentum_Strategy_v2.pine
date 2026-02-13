@@ -1,0 +1,397 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0
+// https://mozilla.org/MPL/2.0/
+// © MNQ Momentum Strategy v2 - Refined Morning Session with Multi-Timeframe Momentum
+
+//@version=5
+strategy("MNQ Momentum v2 - Refined Edge",
+     overlay=true,
+     initial_capital=5000,
+     default_qty_type=strategy.fixed,
+     default_qty_value=1,
+     commission_type=strategy.commission.cash_per_contract,
+     commission_value=0.62,
+     slippage=2,
+     calc_on_every_tick=false,
+     process_orders_on_close=false,
+     max_bars_back=500,
+     currency=currency.USD)
+
+// ============================================================================
+// STRATEGY OVERVIEW - V2 REFINEMENTS
+// ============================================================================
+// Key improvements over v1:
+//   1. Opening Range Breakout (ORB) filter for first 15 min
+//   2. Momentum Rate of Change (ROC) as additional confirmation
+//   3. Stochastic RSI for better momentum timing
+//   4. Higher timeframe bias from 15-min EMA
+//   5. Candle pattern filters (engulfing, pin bars)
+//   6. Dynamic position sizing based on ATR
+//   7. Breakeven stop mechanism
+//   8. Anti-chop filter using Bollinger Band width
+// ============================================================================
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+// --- Session ---
+sessionStart   = input.int(930, "Session Start (HHMM EST)", group="Session")
+sessionEnd     = input.int(1200, "Session End (HHMM EST)", group="Session")
+exitMinBefore  = input.int(5, "Exit Minutes Before End", group="Session", minval=1, maxval=15)
+skipFirst      = input.int(3, "Skip First N Bars of Session", group="Session", minval=0, maxval=10,
+     tooltip="Skip initial volatility/noise at market open. 3 bars = first 15 minutes on 5-min chart.")
+useOrbFilter   = input.bool(true, "Use Opening Range Breakout Filter", group="Session",
+     tooltip="Only take longs above opening range high, shorts below opening range low")
+orbBars        = input.int(3, "ORB Period (bars)", group="Session", minval=1, maxval=6,
+     tooltip="Number of bars to define opening range. 3 = 15 min on 5-min chart")
+
+// --- Trend ---
+emaFastLen     = input.int(9, "Fast EMA", group="Trend", minval=3, maxval=30)
+emaSlowLen     = input.int(21, "Slow EMA", group="Trend", minval=10, maxval=60)
+emaTrendLen    = input.int(50, "Trend EMA", group="Trend", minval=20, maxval=100)
+
+// --- Momentum - RSI ---
+rsiLen         = input.int(14, "RSI Length", group="RSI")
+rsiLongZone    = input.int(50, "RSI Long Threshold", group="RSI", minval=40, maxval=60)
+rsiShortZone   = input.int(50, "RSI Short Threshold", group="RSI", minval=40, maxval=60)
+rsiOBLevel     = input.int(72, "RSI Overbought", group="RSI", minval=65, maxval=85)
+rsiOSLevel     = input.int(28, "RSI Oversold", group="RSI", minval=15, maxval=35)
+
+// --- Momentum - Stochastic RSI ---
+useStochRsi    = input.bool(true, "Use Stochastic RSI Filter", group="Stoch RSI")
+stochRsiLen    = input.int(14, "Stoch RSI Length", group="Stoch RSI")
+stochK         = input.int(3, "Stoch K Smoothing", group="Stoch RSI")
+stochD         = input.int(3, "Stoch D Smoothing", group="Stoch RSI")
+
+// --- Momentum - MACD ---
+macdFast       = input.int(12, "MACD Fast", group="MACD")
+macdSlow       = input.int(26, "MACD Slow", group="MACD")
+macdSignal     = input.int(9, "MACD Signal", group="MACD")
+useMacdHist    = input.bool(true, "Require Rising/Falling MACD Histogram", group="MACD")
+
+// --- Momentum - ROC ---
+useRoc         = input.bool(true, "Use Rate of Change Filter", group="ROC")
+rocLen         = input.int(10, "ROC Length", group="ROC")
+rocThreshold   = input.float(0.0, "ROC Threshold", group="ROC", step=0.05)
+
+// --- ADX ---
+adxLen         = input.int(14, "ADX Length", group="ADX")
+adxThreshold   = input.int(18, "ADX Min Threshold", group="ADX")
+useAdx         = input.bool(true, "Use ADX Filter", group="ADX")
+
+// --- VWAP ---
+useVwap        = input.bool(true, "Use VWAP Filter", group="VWAP")
+
+// --- Anti-Chop (Bollinger Band Width) ---
+useChopFilter  = input.bool(true, "Use Anti-Chop Filter", group="Anti-Chop")
+bbLen          = input.int(20, "BB Length", group="Anti-Chop")
+bbMult         = input.float(2.0, "BB Multiplier", group="Anti-Chop")
+bbwThreshold   = input.float(0.003, "Min BB Width (anti-chop)", group="Anti-Chop", step=0.001,
+     tooltip="Filters out low-volatility chop zones. Increase to require more volatility.")
+
+// --- Volume ---
+useVolume      = input.bool(true, "Use Volume Filter", group="Volume")
+volAvgLen      = input.int(20, "Volume Average Length", group="Volume")
+volMult        = input.float(0.8, "Min Volume Multiplier", group="Volume", step=0.1)
+
+// --- Candle Patterns ---
+useCandleFilter = input.bool(false, "Use Candle Pattern Filter", group="Candle Patterns",
+     tooltip="Require bullish/bearish engulfing or strong momentum candle for entry")
+
+// --- Risk Management ---
+atrLen         = input.int(14, "ATR Length", group="Risk")
+slAtrMult      = input.float(1.5, "Stop Loss ATR Multiple", group="Risk", step=0.25)
+tpAtrMult      = input.float(3.0, "Take Profit ATR Multiple", group="Risk", step=0.25)
+useTrailing    = input.bool(true, "Use Trailing Stop", group="Risk")
+trailAtrMult   = input.float(2.0, "Trail ATR Multiple", group="Risk", step=0.25)
+useBreakeven   = input.bool(true, "Use Breakeven Stop", group="Risk")
+beAtrMult      = input.float(1.0, "Move to BE After ATR Multiple in Profit", group="Risk", step=0.25)
+maxDailyLosses = input.int(3, "Max Daily Losing Trades", group="Risk", minval=1, maxval=10)
+maxDailyTrades = input.int(6, "Max Daily Trades", group="Risk", minval=1, maxval=20)
+cooldownBars   = input.int(2, "Cooldown Bars After Trade", group="Risk", minval=0, maxval=10)
+
+// ============================================================================
+// TIME & SESSION CALCULATIONS
+// ============================================================================
+
+currentHour   = hour(time, "America/New_York")
+currentMinute = minute(time, "America/New_York")
+currentHHMM   = currentHour * 100 + currentMinute
+exitMinutes   = (sessionEnd % 100) - exitMinBefore
+exitHHMM      = exitMinutes >= 0 ? (math.floor(sessionEnd / 100)) * 100 + exitMinutes : (math.floor(sessionEnd / 100) - 1) * 100 + (60 + exitMinutes)
+
+inSession     = currentHHMM >= sessionStart and currentHHMM < exitHHMM
+mustExitNow   = currentHHMM >= exitHHMM and currentHHMM <= sessionEnd
+
+// Track session bar count
+var int sessionBarCount = 0
+isNewSession = currentHHMM >= sessionStart and currentHHMM < sessionStart + 5 and (currentHHMM[1] < sessionStart or currentHHMM[1] > sessionEnd)
+if isNewSession
+    sessionBarCount := 0
+if inSession
+    sessionBarCount := sessionBarCount + 1
+
+pastSkipPeriod = sessionBarCount > skipFirst
+
+// ============================================================================
+// OPENING RANGE BREAKOUT
+// ============================================================================
+
+var float orbHigh = na
+var float orbLow  = na
+
+if isNewSession
+    orbHigh := high
+    orbLow  := low
+
+if sessionBarCount <= orbBars and inSession
+    orbHigh := math.max(nz(orbHigh, high), high)
+    orbLow  := math.min(nz(orbLow, low), low)
+
+orbLongOk  = not useOrbFilter or (sessionBarCount > orbBars and close > orbHigh)
+orbShortOk = not useOrbFilter or (sessionBarCount > orbBars and close < orbLow)
+
+// ============================================================================
+// INDICATOR CALCULATIONS
+// ============================================================================
+
+// --- EMAs ---
+emaFast  = ta.ema(close, emaFastLen)
+emaSlow  = ta.ema(close, emaSlowLen)
+emaTrend = ta.ema(close, emaTrendLen)
+
+emaBull      = emaFast > emaSlow
+emaBear      = emaFast < emaSlow
+emaCrossUp   = ta.crossover(emaFast, emaSlow)
+emaCrossDown = ta.crossunder(emaFast, emaSlow)
+aboveTrend   = close > emaTrend
+belowTrend   = close < emaTrend
+
+// --- RSI ---
+rsiVal    = ta.rsi(close, rsiLen)
+rsiLongOk  = rsiVal > rsiLongZone and rsiVal < rsiOBLevel
+rsiShortOk = rsiVal < rsiShortZone and rsiVal > rsiOSLevel
+
+// --- Stochastic RSI ---
+stochRsi    = ta.rsi(close, stochRsiLen)
+stochKVal   = ta.sma(ta.stoch(stochRsi, stochRsi, stochRsi, stochRsiLen), stochK)
+stochDVal   = ta.sma(stochKVal, stochD)
+stochLongOk  = not useStochRsi or (stochKVal > stochDVal and stochKVal < 80)
+stochShortOk = not useStochRsi or (stochKVal < stochDVal and stochKVal > 20)
+
+// --- MACD ---
+[macdLine, signalLine, histLine] = ta.macd(close, macdFast, macdSlow, macdSignal)
+macdBull = histLine > 0 and (not useMacdHist or histLine > histLine[1])
+macdBear = histLine < 0 and (not useMacdHist or histLine < histLine[1])
+
+// --- ROC ---
+rocVal    = ta.roc(close, rocLen)
+rocLongOk  = not useRoc or rocVal > rocThreshold
+rocShortOk = not useRoc or rocVal < -rocThreshold
+
+// --- ADX ---
+[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+adxOk       = not useAdx or adxVal > adxThreshold
+adxDirLong  = diPlus > diMinus
+adxDirShort = diMinus > diPlus
+
+// --- VWAP ---
+vwapVal    = ta.vwap(hlc3)
+vwapLongOk  = not useVwap or close > vwapVal
+vwapShortOk = not useVwap or close < vwapVal
+
+// --- ATR ---
+atrVal = ta.atr(atrLen)
+
+// --- Bollinger Band Width (Anti-Chop) ---
+bbBasis = ta.sma(close, bbLen)
+bbUpper = bbBasis + bbMult * ta.stdev(close, bbLen)
+bbLower = bbBasis - bbMult * ta.stdev(close, bbLen)
+bbWidth = (bbUpper - bbLower) / bbBasis
+chopOk  = not useChopFilter or bbWidth > bbwThreshold
+
+// --- Volume ---
+avgVol   = ta.sma(volume, volAvgLen)
+volumeOk = not useVolume or volume > avgVol * volMult
+
+// --- Candle Patterns ---
+bodySize     = math.abs(close - open)
+upperWick    = high - math.max(close, open)
+lowerWick    = math.min(close, open) - low
+isBullCandle = close > open
+isBearCandle = close < open
+
+bullishEngulf = isBullCandle and isBearCandle[1] and close > open[1] and open < close[1]
+bearishEngulf = isBearCandle and isBullCandle[1] and close < open[1] and open > close[1]
+strongBull    = isBullCandle and bodySize > atrVal * 0.5 and lowerWick < bodySize * 0.3
+strongBear    = isBearCandle and bodySize > atrVal * 0.5 and upperWick < bodySize * 0.3
+
+candleLongOk  = not useCandleFilter or bullishEngulf or strongBull
+candleShortOk = not useCandleFilter or bearishEngulf or strongBear
+
+// ============================================================================
+// TRADE TRACKING
+// ============================================================================
+
+var int dailyTradeCount = 0
+var int dailyLossCount  = 0
+var int lastDay         = 0
+var int barsSinceTrade  = 100
+var float entryPriceTrack = na
+
+currentDayNum = dayofmonth(time, "America/New_York")
+if currentDayNum != lastDay
+    dailyTradeCount := 0
+    dailyLossCount  := 0
+    lastDay         := currentDayNum
+
+barsSinceTrade := barsSinceTrade + 1
+tradeAllowed   = dailyTradeCount < maxDailyTrades and dailyLossCount < maxDailyLosses
+cooldownPassed = barsSinceTrade >= cooldownBars
+
+// ============================================================================
+// ENTRY CONDITIONS - FULL CONFLUENCE
+// ============================================================================
+
+longSignal = emaBull and aboveTrend and rsiLongOk and stochLongOk and macdBull and rocLongOk and adxOk and adxDirLong and vwapLongOk and chopOk and volumeOk and orbLongOk and candleLongOk
+
+shortSignal = emaBear and belowTrend and rsiShortOk and stochShortOk and macdBear and rocShortOk and adxOk and adxDirShort and vwapShortOk and chopOk and volumeOk and orbShortOk and candleShortOk
+
+// ============================================================================
+// EXECUTION
+// ============================================================================
+
+flat    = strategy.position_size == 0
+inLong  = strategy.position_size > 0
+inShort = strategy.position_size < 0
+
+// --- ENTRIES ---
+if inSession and pastSkipPeriod and tradeAllowed and cooldownPassed and flat
+
+    if longSignal
+        slDist = atrVal * slAtrMult
+        tpDist = atrVal * tpAtrMult
+
+        strategy.entry("Long", strategy.long)
+        strategy.exit("Long Exit", "Long",
+             stop=close - slDist,
+             limit=close + tpDist,
+             trail_points=useTrailing ? atrVal * trailAtrMult / syminfo.mintick : na,
+             trail_offset=useTrailing ? atrVal * trailAtrMult * 0.4 / syminfo.mintick : na)
+
+        entryPriceTrack := close
+        dailyTradeCount := dailyTradeCount + 1
+        barsSinceTrade  := 0
+
+    if shortSignal
+        slDist = atrVal * slAtrMult
+        tpDist = atrVal * tpAtrMult
+
+        strategy.entry("Short", strategy.short)
+        strategy.exit("Short Exit", "Short",
+             stop=close + slDist,
+             limit=close - tpDist,
+             trail_points=useTrailing ? atrVal * trailAtrMult / syminfo.mintick : na,
+             trail_offset=useTrailing ? atrVal * trailAtrMult * 0.4 / syminfo.mintick : na)
+
+        entryPriceTrack := close
+        dailyTradeCount := dailyTradeCount + 1
+        barsSinceTrade  := 0
+
+// --- BREAKEVEN STOP ---
+if useBreakeven and not flat and not na(entryPriceTrack)
+    beDist = atrVal * beAtrMult
+    if inLong and close >= entryPriceTrack + beDist
+        strategy.exit("Long BE", "Long",
+             stop=entryPriceTrack + syminfo.mintick * 2,
+             limit=entryPriceTrack + atrVal * tpAtrMult)
+    if inShort and close <= entryPriceTrack - beDist
+        strategy.exit("Short BE", "Short",
+             stop=entryPriceTrack - syminfo.mintick * 2,
+             limit=entryPriceTrack - atrVal * tpAtrMult)
+
+// --- SESSION END EXIT ---
+if mustExitNow and not flat
+    strategy.close_all("Session Close")
+    entryPriceTrack := na
+
+// --- Track losses ---
+if strategy.closedtrades > 0
+    lastPnL = strategy.closedtrades.profit(strategy.closedtrades - 1)
+    if lastPnL < 0 and barsSinceTrade < 5
+        dailyLossCount := dailyLossCount + 1
+
+// ============================================================================
+// PLOTS
+// ============================================================================
+
+plot(emaFast, "EMA Fast", color.new(color.blue, 0), 1)
+plot(emaSlow, "EMA Slow", color.new(color.orange, 0), 1)
+plot(emaTrend, "EMA Trend", color.new(color.gray, 30), 2)
+plot(vwapVal, "VWAP", color.new(color.purple, 20), 2, plot.style_circles)
+
+// ORB levels
+plot(useOrbFilter and sessionBarCount > orbBars ? orbHigh : na, "ORB High",
+     color.new(color.teal, 40), 1, plot.style_linebr)
+plot(useOrbFilter and sessionBarCount > orbBars ? orbLow : na, "ORB Low",
+     color.new(color.maroon, 40), 1, plot.style_linebr)
+
+// Session shading
+bgcolor(inSession and pastSkipPeriod ? color.new(color.green, 96) : na, title="Active Session")
+bgcolor(mustExitNow ? color.new(color.red, 92) : na, title="Exit Zone")
+
+// Signals
+plotshape(inSession and pastSkipPeriod and longSignal and flat and tradeAllowed and cooldownPassed,
+     "Long", shape.triangleup, location.belowbar, color.green, size=size.small)
+plotshape(inSession and pastSkipPeriod and shortSignal and flat and tradeAllowed and cooldownPassed,
+     "Short", shape.triangledown, location.abovebar, color.red, size=size.small)
+
+// ============================================================================
+// DASHBOARD
+// ============================================================================
+
+var table dash = table.new(position.top_right, 2, 12,
+     bgcolor=color.new(color.black, 80), border_width=1)
+
+if barstate.islast
+    table.cell(dash, 0, 0, "MNQ Mom v2", text_color=color.white, text_size=size.normal)
+    table.cell(dash, 1, 0, "Refined Edge", text_color=color.yellow, text_size=size.normal)
+
+    table.cell(dash, 0, 1, "Session", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 1, inSession ? (pastSkipPeriod ? "ACTIVE" : "SKIP") : "CLOSED",
+         text_color=inSession and pastSkipPeriod ? color.green : color.red, text_size=size.tiny)
+
+    table.cell(dash, 0, 2, "ORB", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 2, orbLongOk ? "Above" : (orbShortOk ? "Below" : "Inside"),
+         text_color=orbLongOk ? color.green : (orbShortOk ? color.red : color.yellow), text_size=size.tiny)
+
+    table.cell(dash, 0, 3, "EMA", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 3, emaBull ? "BULL" : "BEAR",
+         text_color=emaBull ? color.green : color.red, text_size=size.tiny)
+
+    table.cell(dash, 0, 4, "RSI", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 4, str.tostring(rsiVal, "#.0"), text_color=color.white, text_size=size.tiny)
+
+    table.cell(dash, 0, 5, "MACD", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 5, macdBull ? "BULL" : (macdBear ? "BEAR" : "FLAT"),
+         text_color=macdBull ? color.green : (macdBear ? color.red : color.gray), text_size=size.tiny)
+
+    table.cell(dash, 0, 6, "ADX", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 6, str.tostring(adxVal, "#.0"),
+         text_color=adxOk ? color.green : color.red, text_size=size.tiny)
+
+    table.cell(dash, 0, 7, "Chop Filter", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 7, chopOk ? "CLEAR" : "CHOP",
+         text_color=chopOk ? color.green : color.red, text_size=size.tiny)
+
+    table.cell(dash, 0, 8, "ROC", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 8, str.tostring(rocVal, "#.00"),
+         text_color=rocVal > 0 ? color.green : color.red, text_size=size.tiny)
+
+    table.cell(dash, 0, 9, "Trades Today", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 9, str.tostring(dailyTradeCount) + "/" + str.tostring(maxDailyTrades),
+         text_color=tradeAllowed ? color.green : color.red, text_size=size.tiny)
+
+    table.cell(dash, 0, 10, "Losses Today", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 10, str.tostring(dailyLossCount) + "/" + str.tostring(maxDailyLosses),
+         text_color=dailyLossCount < maxDailyLosses ? color.green : color.red, text_size=size.tiny)

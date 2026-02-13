@@ -1,0 +1,431 @@
+// This Pine Script™ code is subject to the terms of the Mozilla Public License 2.0
+// https://mozilla.org/MPL/2.0/
+// © MNQ Momentum Strategy v3 - Momentum Pullback + Continuation
+
+//@version=5
+strategy("MNQ Momentum v3 - Pullback Continuation",
+     overlay=true,
+     initial_capital=5000,
+     default_qty_type=strategy.fixed,
+     default_qty_value=1,
+     commission_type=strategy.commission.cash_per_contract,
+     commission_value=0.62,
+     slippage=2,
+     calc_on_every_tick=false,
+     process_orders_on_close=false,
+     max_bars_back=500,
+     currency=currency.USD)
+
+// ============================================================================
+// STRATEGY CONCEPT
+// ============================================================================
+// Instead of chasing momentum breakouts, this strategy:
+//   1. Identifies the dominant momentum direction (trend)
+//   2. Waits for a pullback INTO support/resistance (EMA, VWAP)
+//   3. Enters when momentum RESUMES in the trend direction
+//
+// This gives better entries, tighter stops, and superior risk/reward.
+//
+// The "continuation" signal uses:
+//   - RSI bouncing off 50 level (not extreme)
+//   - MACD histogram turning back in trend direction
+//   - Price bouncing off key EMA or VWAP
+//   - Confirmation candle closing in trend direction
+// ============================================================================
+
+// ============================================================================
+// INPUTS
+// ============================================================================
+
+// --- Session ---
+sessionStart   = input.int(930, "Session Start", group="Session")
+sessionEnd     = input.int(1200, "Session End", group="Session")
+exitBefore     = input.int(5, "Exit Mins Before End", group="Session")
+skipBars       = input.int(2, "Skip First N Bars", group="Session", minval=0, maxval=6)
+
+// --- Trend Definition ---
+trendEmaLen    = input.int(50, "Trend EMA", group="Trend", minval=20, maxval=100)
+fastEmaLen     = input.int(9, "Fast EMA (pullback zone)", group="Trend", minval=5, maxval=20)
+slowEmaLen     = input.int(21, "Slow EMA (pullback zone)", group="Trend", minval=15, maxval=40)
+
+// --- Pullback Detection ---
+pullbackDepth  = input.int(3, "Min Pullback Bars", group="Pullback", minval=1, maxval=8,
+     tooltip="Minimum bars of counter-trend move before entry signal")
+pullbackToEma  = input.bool(true, "Require Pullback to Touch EMA Zone", group="Pullback",
+     tooltip="Price must touch or cross below the fast/slow EMA zone during pullback")
+pullbackToVwap = input.bool(false, "Require Pullback to Touch VWAP", group="Pullback")
+
+// --- Continuation Signal ---
+rsiLen         = input.int(14, "RSI Length", group="Continuation Signal")
+rsiBounceZone  = input.int(10, "RSI Bounce Zone Width", group="Continuation Signal",
+     tooltip="RSI must be within this distance from 50 during pullback")
+macdFast       = input.int(12, "MACD Fast", group="Continuation Signal")
+macdSlow       = input.int(26, "MACD Slow", group="Continuation Signal")
+macdSignalLen  = input.int(9, "MACD Signal", group="Continuation Signal")
+requireMacdTurn = input.bool(true, "Require MACD Histogram Turn", group="Continuation Signal")
+
+// --- Confirmation ---
+requireConfirmCandle = input.bool(true, "Require Confirmation Candle", group="Confirmation",
+     tooltip="Entry candle must close in the direction of the trend")
+useAdx         = input.bool(true, "Use ADX Trend Filter", group="Confirmation")
+adxLen         = input.int(14, "ADX Length", group="Confirmation")
+adxMin         = input.int(18, "ADX Minimum", group="Confirmation")
+useVwapBias    = input.bool(true, "Use VWAP Directional Bias", group="Confirmation")
+useVolume      = input.bool(true, "Require Above-Avg Volume on Entry", group="Confirmation")
+volAvgLen      = input.int(20, "Volume Avg Length", group="Confirmation")
+volMult        = input.float(0.9, "Volume Multiplier", group="Confirmation", step=0.1)
+
+// --- Risk Management ---
+atrLen         = input.int(14, "ATR Length", group="Risk")
+slMode         = input.string("Swing", "Stop Loss Mode",
+     options=["ATR", "Swing", "EMA"], group="Risk",
+     tooltip="ATR: fixed ATR multiple | Swing: below/above pullback extreme | EMA: below/above slow EMA")
+slAtrMult      = input.float(1.5, "SL ATR Multiple (if ATR mode)", group="Risk", step=0.25)
+slPadding      = input.float(0.5, "SL Padding ATR (Swing/EMA mode)", group="Risk", step=0.25,
+     tooltip="Extra ATR padding added beyond swing low/EMA for stop")
+tpMode         = input.string("RR", "Take Profit Mode",
+     options=["RR", "ATR", "Extension"], group="Risk",
+     tooltip="RR: risk/reward ratio | ATR: fixed ATR multiple | Extension: measured move")
+tpRR           = input.float(2.5, "TP Risk:Reward Ratio (if RR mode)", group="Risk", step=0.25)
+tpAtrMult      = input.float(3.0, "TP ATR Multiple (if ATR mode)", group="Risk", step=0.25)
+useTrailing    = input.bool(true, "Use Trailing Stop", group="Risk")
+trailAtrMult   = input.float(1.8, "Trail ATR Multiple", group="Risk", step=0.25)
+useBreakeven   = input.bool(true, "Move to Breakeven", group="Risk")
+beAtrMult      = input.float(1.0, "BE After ATR Multiple", group="Risk", step=0.25)
+maxDailyLosses = input.int(3, "Max Daily Losses", group="Risk")
+maxDailyTrades = input.int(5, "Max Daily Trades", group="Risk")
+cooldownBars   = input.int(3, "Cooldown Bars", group="Risk")
+
+// ============================================================================
+// SESSION
+// ============================================================================
+
+hr   = hour(time, "America/New_York")
+mn   = minute(time, "America/New_York")
+hhmm = hr * 100 + mn
+
+exitMn   = (sessionEnd % 100) - exitBefore
+exitHHMM = exitMn >= 0 ? math.floor(sessionEnd / 100) * 100 + exitMn : (math.floor(sessionEnd / 100) - 1) * 100 + (60 + exitMn)
+
+inSession = hhmm >= sessionStart and hhmm < exitHHMM
+mustExit  = hhmm >= exitHHMM and hhmm <= sessionEnd
+
+var int sessBars = 0
+newSess = hhmm >= sessionStart and hhmm < sessionStart + 5 and (hhmm[1] < sessionStart or hhmm[1] > sessionEnd)
+if newSess
+    sessBars := 0
+if inSession
+    sessBars := sessBars + 1
+
+pastSkip = sessBars > skipBars
+
+// ============================================================================
+// INDICATORS
+// ============================================================================
+
+emaFast  = ta.ema(close, fastEmaLen)
+emaSlow  = ta.ema(close, slowEmaLen)
+emaTrend = ta.ema(close, trendEmaLen)
+vwapVal  = ta.vwap(hlc3)
+atrVal   = ta.atr(atrLen)
+
+// Trend direction
+trendUp   = emaFast > emaSlow and close > emaTrend
+trendDown = emaFast < emaSlow and close < emaTrend
+
+// RSI
+rsiVal = ta.rsi(close, rsiLen)
+
+// MACD
+[macdLine, signalLine, histLine] = ta.macd(close, macdFast, macdSlow, macdSignalLen)
+histTurningUp   = histLine > histLine[1] and histLine[1] <= histLine[2]
+histTurningDown = histLine < histLine[1] and histLine[1] >= histLine[2]
+histRising      = histLine > histLine[1]
+histFalling     = histLine < histLine[1]
+
+// ADX
+[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+adxOk = not useAdx or adxVal > adxMin
+
+// Volume
+avgVol   = ta.sma(volume, volAvgLen)
+volOk    = not useVolume or volume > avgVol * volMult
+
+// ============================================================================
+// PULLBACK DETECTION
+// ============================================================================
+
+// Count consecutive bars moving against the trend
+var int bearBars = 0
+var int bullBars = 0
+
+if close < open  // bearish bar
+    bearBars := bearBars + 1
+    bullBars := 0
+else if close > open  // bullish bar
+    bullBars := bullBars + 1
+    bearBars := 0
+else
+    bearBars := 0
+    bullBars := 0
+
+// Pullback in uptrend: series of bearish bars pulling back to EMA zone
+// Track pullback swing low/high
+var float pullbackLow  = na
+var float pullbackHigh = na
+
+// Detect pullback touching EMA zone
+touchedEmaZoneLong  = low <= math.max(emaFast, emaSlow) and low >= emaSlow - atrVal * 0.5
+touchedEmaZoneShort = high >= math.min(emaFast, emaSlow) and high <= emaSlow + atrVal * 0.5
+touchedVwapLong     = low <= vwapVal + atrVal * 0.2 and low >= vwapVal - atrVal * 0.5
+touchedVwapShort    = high >= vwapVal - atrVal * 0.2 and high <= vwapVal + atrVal * 0.5
+
+// Track if pullback conditions were met in recent bars
+var bool hadPullbackLong  = false
+var bool hadPullbackShort = false
+
+// Lookback for pullback in last N bars
+pullbackWindowLong = false
+pullbackWindowShort = false
+for i = 1 to 8
+    if close[i] < open[i]  // bearish bar (pullback in uptrend)
+        pullbackWindowLong := true
+    if close[i] > open[i]  // bullish bar (pullback in downtrend)
+        pullbackWindowShort := true
+
+// Check if pullback reached EMA zone in recent bars
+emaZoneTouchedRecently_Long = false
+emaZoneTouchedRecently_Short = false
+vwapTouchedRecently_Long = false
+vwapTouchedRecently_Short = false
+
+for i = 0 to 5
+    if low[i] <= math.max(emaFast[i], emaSlow[i]) + atrVal * 0.3
+        emaZoneTouchedRecently_Long := true
+    if high[i] >= math.min(emaFast[i], emaSlow[i]) - atrVal * 0.3
+        emaZoneTouchedRecently_Short := true
+    if low[i] <= vwapVal[i] + atrVal * 0.3
+        vwapTouchedRecently_Long := true
+    if high[i] >= vwapVal[i] - atrVal * 0.3
+        vwapTouchedRecently_Short := true
+
+// Find swing low/high of pullback for stop placement
+recentSwingLow  = ta.lowest(low, 5)
+recentSwingHigh = ta.highest(high, 5)
+
+// Pullback quality check
+pullbackQualityLong = pullbackWindowLong and
+     (not pullbackToEma or emaZoneTouchedRecently_Long) and
+     (not pullbackToVwap or vwapTouchedRecently_Long)
+
+pullbackQualityShort = pullbackWindowShort and
+     (not pullbackToEma or emaZoneTouchedRecently_Short) and
+     (not pullbackToVwap or vwapTouchedRecently_Short)
+
+// ============================================================================
+// CONTINUATION SIGNAL
+// ============================================================================
+
+// RSI near 50 zone during/after pullback (not exhausted)
+rsiInBounceZoneLong  = rsiVal >= (50 - rsiBounceZone) and rsiVal <= (50 + rsiBounceZone + 10)
+rsiInBounceZoneShort = rsiVal >= (50 - rsiBounceZone - 10) and rsiVal <= (50 + rsiBounceZone)
+
+// MACD histogram turning back in trend direction
+macdContinueLong  = not requireMacdTurn or histRising
+macdContinueShort = not requireMacdTurn or histFalling
+
+// Confirmation candle
+confirmLong  = not requireConfirmCandle or (close > open and close > close[1])
+confirmShort = not requireConfirmCandle or (close < open and close < close[1])
+
+// VWAP bias
+vwapOkLong  = not useVwapBias or close > vwapVal
+vwapOkShort = not useVwapBias or close < vwapVal
+
+// ============================================================================
+// FULL ENTRY CONDITIONS
+// ============================================================================
+
+longEntry = trendUp and pullbackQualityLong and rsiInBounceZoneLong and macdContinueLong and confirmLong and adxOk and vwapOkLong and volOk
+
+shortEntry = trendDown and pullbackQualityShort and rsiInBounceZoneShort and macdContinueShort and confirmShort and adxOk and vwapOkShort and volOk
+
+// ============================================================================
+// TRADE MANAGEMENT
+// ============================================================================
+
+var int dTrades = 0
+var int dLosses = 0
+var int dDay    = 0
+var int barsSince = 100
+var float trackEntry = na
+
+dayNum = dayofmonth(time, "America/New_York")
+if dayNum != dDay
+    dTrades := 0
+    dLosses := 0
+    dDay    := dayNum
+
+barsSince := barsSince + 1
+canTrade  = dTrades < maxDailyTrades and dLosses < maxDailyLosses and barsSince >= cooldownBars
+
+flat    = strategy.position_size == 0
+inLong  = strategy.position_size > 0
+inShort = strategy.position_size < 0
+
+// ============================================================================
+// STOP LOSS CALCULATION
+// ============================================================================
+
+calcSL_Long(entryP) =>
+    switch slMode
+        "ATR"   => entryP - atrVal * slAtrMult
+        "Swing" => recentSwingLow - atrVal * slPadding
+        "EMA"   => emaSlow - atrVal * slPadding
+        => entryP - atrVal * slAtrMult
+
+calcSL_Short(entryP) =>
+    switch slMode
+        "ATR"   => entryP + atrVal * slAtrMult
+        "Swing" => recentSwingHigh + atrVal * slPadding
+        "EMA"   => emaSlow + atrVal * slPadding
+        => entryP + atrVal * slAtrMult
+
+// ============================================================================
+// EXECUTION
+// ============================================================================
+
+if inSession and pastSkip and canTrade and flat
+
+    if longEntry
+        ep = close
+        sl = calcSL_Long(ep)
+        slDist = ep - sl
+
+        tp = switch tpMode
+            "RR"        => ep + slDist * tpRR
+            "ATR"       => ep + atrVal * tpAtrMult
+            "Extension" => ep + (ep - recentSwingLow) * 1.618
+            => ep + slDist * tpRR
+
+        strategy.entry("Long", strategy.long)
+        strategy.exit("Long X", "Long",
+             stop=sl, limit=tp,
+             trail_points=useTrailing ? atrVal * trailAtrMult / syminfo.mintick : na,
+             trail_offset=useTrailing ? atrVal * trailAtrMult * 0.4 / syminfo.mintick : na)
+
+        trackEntry := ep
+        dTrades    := dTrades + 1
+        barsSince  := 0
+
+    if shortEntry
+        ep = close
+        sl = calcSL_Short(ep)
+        slDist = sl - ep
+
+        tp = switch tpMode
+            "RR"        => ep - slDist * tpRR
+            "ATR"       => ep - atrVal * tpAtrMult
+            "Extension" => ep - (recentSwingHigh - ep) * 1.618
+            => ep - slDist * tpRR
+
+        strategy.entry("Short", strategy.short)
+        strategy.exit("Short X", "Short",
+             stop=sl, limit=tp,
+             trail_points=useTrailing ? atrVal * trailAtrMult / syminfo.mintick : na,
+             trail_offset=useTrailing ? atrVal * trailAtrMult * 0.4 / syminfo.mintick : na)
+
+        trackEntry := ep
+        dTrades    := dTrades + 1
+        barsSince  := 0
+
+// --- Breakeven ---
+if useBreakeven and not flat and not na(trackEntry)
+    beDist = atrVal * beAtrMult
+    if inLong and close >= trackEntry + beDist
+        strategy.exit("Long BE", "Long",
+             stop=trackEntry + syminfo.mintick * 2,
+             limit=trackEntry + atrVal * tpAtrMult)
+    if inShort and close <= trackEntry - beDist
+        strategy.exit("Short BE", "Short",
+             stop=trackEntry - syminfo.mintick * 2,
+             limit=trackEntry - atrVal * tpAtrMult)
+
+// --- Session End ---
+if mustExit and not flat
+    strategy.close_all("Session End")
+    trackEntry := na
+
+// --- Track losses ---
+if strategy.closedtrades > 0
+    lp = strategy.closedtrades.profit(strategy.closedtrades - 1)
+    if lp < 0 and barsSince < 5
+        dLosses := dLosses + 1
+
+// ============================================================================
+// PLOTS
+// ============================================================================
+
+plot(emaFast, "Fast EMA", color.new(color.blue, 0), 1)
+plot(emaSlow, "Slow EMA", color.new(color.orange, 0), 1)
+plot(emaTrend, "Trend EMA", color.new(color.gray, 30), 2, plot.style_line)
+plot(vwapVal, "VWAP", color.new(color.purple, 20), 2, plot.style_circles)
+
+// Pullback zone visualization
+emaZoneUpper = math.max(emaFast, emaSlow)
+emaZoneLower = math.min(emaFast, emaSlow)
+p1 = plot(emaZoneUpper, "EMA Zone Upper", color.new(color.blue, 80))
+p2 = plot(emaZoneLower, "EMA Zone Lower", color.new(color.orange, 80))
+fill(p1, p2, color=trendUp ? color.new(color.green, 90) : (trendDown ? color.new(color.red, 90) : color.new(color.gray, 95)), title="EMA Pullback Zone")
+
+bgcolor(inSession and pastSkip ? color.new(color.green, 96) : na)
+bgcolor(mustExit ? color.new(color.red, 92) : na)
+
+plotshape(inSession and pastSkip and longEntry and flat and canTrade,
+     "Long", shape.triangleup, location.belowbar, color.green, size=size.small)
+plotshape(inSession and pastSkip and shortEntry and flat and canTrade,
+     "Short", shape.triangledown, location.abovebar, color.red, size=size.small)
+
+// Pullback markers
+plotshape(trendUp and pullbackQualityLong and not longEntry and inSession,
+     "Pullback Ready (Long)", shape.circle, location.belowbar, color.new(color.green, 60), size=size.tiny)
+plotshape(trendDown and pullbackQualityShort and not shortEntry and inSession,
+     "Pullback Ready (Short)", shape.circle, location.abovebar, color.new(color.red, 60), size=size.tiny)
+
+// ============================================================================
+// DASHBOARD
+// ============================================================================
+
+var table dash = table.new(position.top_right, 2, 10,
+     bgcolor=color.new(color.black, 80), border_width=1)
+
+if barstate.islast
+    table.cell(dash, 0, 0, "MNQ v3", text_color=color.white, text_size=size.normal)
+    table.cell(dash, 1, 0, "Pullback", text_color=color.aqua, text_size=size.normal)
+
+    table.cell(dash, 0, 1, "Trend", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 1, trendUp ? "UP" : (trendDown ? "DOWN" : "FLAT"),
+         text_color=trendUp ? color.green : (trendDown ? color.red : color.gray), text_size=size.tiny)
+
+    table.cell(dash, 0, 2, "Pullback", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 2,
+         pullbackQualityLong ? "LONG READY" : (pullbackQualityShort ? "SHORT READY" : "NONE"),
+         text_color=pullbackQualityLong ? color.green : (pullbackQualityShort ? color.red : color.gray),
+         text_size=size.tiny)
+
+    table.cell(dash, 0, 3, "RSI", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 3, str.tostring(rsiVal, "#.0"), text_color=color.white, text_size=size.tiny)
+
+    table.cell(dash, 0, 4, "MACD Turn", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 4, histRising ? "UP" : (histFalling ? "DOWN" : "-"),
+         text_color=histRising ? color.green : (histFalling ? color.red : color.gray), text_size=size.tiny)
+
+    table.cell(dash, 0, 5, "SL Mode", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 5, slMode, text_color=color.yellow, text_size=size.tiny)
+
+    table.cell(dash, 0, 6, "TP Mode", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 6, tpMode, text_color=color.yellow, text_size=size.tiny)
+
+    table.cell(dash, 0, 7, "Trades", text_color=color.white, text_size=size.tiny)
+    table.cell(dash, 1, 7, str.tostring(dTrades) + "/" + str.tostring(maxDailyTrades),
+         text_color=color.white, text_size=size.tiny)
